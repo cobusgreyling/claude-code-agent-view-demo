@@ -30,3 +30,17 @@ include = ["agent_view_web*"]
 
 [tool.setuptools.package-data]
 agent_view_web = ["static/*.html"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "httpx>=0.27", "ruff>=0.4"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
