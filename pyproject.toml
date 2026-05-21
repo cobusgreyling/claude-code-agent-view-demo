@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-view-web"
+version = "0.1.0"
+description = "Web dashboard companion for Claude Code Agent View — live status, telemetry, and per-session post-mortem."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Cobus Greyling" }]
+keywords = ["claude-code", "agent-view", "dashboard", "telemetry"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+]
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn>=0.27",
+]
+
+[project.scripts]
+agent-view-web = "agent_view_web.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agent_view_web*"]
+
+[tool.setuptools.package-data]
+agent_view_web = ["static/*.html"]

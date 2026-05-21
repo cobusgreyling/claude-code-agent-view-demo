@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Agent View Web</title>
+<style>
+  :root {
+    --bg: #0b0d10;
+    --panel: #14181d;
+    --panel-2: #1a1f26;
+    --border: #232a33;
+    --fg: #e6e8eb;
+    --dim: #8a93a0;
+    --accent: #f6c177;
+    --ready: #5ec8a3;
+    --input: #f6c177;
+    --working: #6db4ff;
+    --completed: #8a93a0;
+    --failed: #ef6a6a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px; line-height: 1.45; }
+  a { color: inherit; }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 18px; }
+  header h1 { margin: 0; font-size: 14px; letter-spacing: 0.04em; }
+  header h1 span.muted { color: var(--dim); font-weight: normal; }
+  .counts { display: flex; gap: 14px; margin-left: auto; color: var(--dim); }
+  .counts b { color: var(--fg); }
+  .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--ready);
+    animation: pulse 2s infinite ease-in-out; }
+  @keyframes pulse { 0%,100%{opacity:.4} 50%{opacity:1} }
+  main { padding: 0; }
+  table { width: 100%; border-collapse: collapse; }
+  thead th { text-align: left; font-weight: normal; color: var(--dim);
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; background: var(--bg); z-index: 1; }
+  tbody td { padding: 10px 14px; border-bottom: 1px solid var(--border);
+    vertical-align: top; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--panel); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    margin-right: 8px; vertical-align: middle; }
+  .dot.ready { background: var(--ready); }
+  .dot.input { background: var(--input); }
+  .dot.working { background: var(--working); animation: pulse 1.4s infinite ease-in-out; }
+  .dot.completed { background: var(--completed); }
+  .dot.failed { background: var(--failed); }
+  .dot.unknown { background: var(--dim); }
+  .status-label { text-transform: uppercase; font-size: 11px; letter-spacing: 0.08em; }
+  .name { font-weight: 500; }
+  .intent { color: var(--dim); margin-top: 2px; max-width: 460px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .branch { color: var(--dim); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .cost { color: var(--accent); }
+  .empty { padding: 60px 20px; text-align: center; color: var(--dim); }
+  .small { font-size: 11px; color: var(--dim); }
+
+  /* Drawer */
+  #drawer { position: fixed; top: 0; right: 0; height: 100vh; width: min(720px, 92vw);
+    background: var(--panel); border-left: 1px solid var(--border);
+    transform: translateX(100%); transition: transform 180ms ease-out;
+    display: flex; flex-direction: column; z-index: 10; }
+  #drawer.open { transform: translateX(0); }
+  #drawer header { border-bottom: 1px solid var(--border); padding: 14px 18px;
+    flex-shrink: 0; }
+  #drawer .body { overflow-y: auto; padding: 18px; flex: 1; }
+  #drawer h2 { margin: 0 0 4px 0; font-size: 14px; }
+  #drawer .close { margin-left: auto; cursor: pointer; color: var(--dim);
+    background: none; border: 0; font-size: 18px; line-height: 1; }
+  .stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+    margin-bottom: 18px; }
+  .stat { background: var(--panel-2); padding: 10px 12px; border-radius: 4px;
+    border: 1px solid var(--border); }
+  .stat .label { color: var(--dim); font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.06em; }
+  .stat .value { font-size: 14px; margin-top: 4px; }
+  section.block { margin-bottom: 22px; }
+  section.block h3 { font-size: 12px; color: var(--dim); margin: 0 0 8px 0;
+    text-transform: uppercase; letter-spacing: 0.08em; font-weight: normal; }
+  .timeline { background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 4px; padding: 4px 0; }
+  .timeline .ev { display: grid; grid-template-columns: 84px 90px 1fr;
+    gap: 10px; padding: 6px 12px; align-items: baseline;
+    border-bottom: 1px solid var(--border); }
+  .timeline .ev:last-child { border-bottom: 0; }
+  .timeline .ev .t { color: var(--dim); font-size: 11px; }
+  .timeline .ev .s { color: var(--accent); font-size: 11px; text-transform: uppercase; }
+  .timeline .ev .d { color: var(--fg); white-space: pre-wrap; word-break: break-word; }
+  .tool-list { background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 4px; padding: 4px 0; max-height: 360px; overflow-y: auto; }
+  .tool-list .row { display: grid; grid-template-columns: 84px 110px 1fr;
+    gap: 10px; padding: 4px 12px; align-items: baseline;
+    border-bottom: 1px solid var(--border); }
+  .tool-list .row:last-child { border-bottom: 0; }
+  .tool-list .row .t { color: var(--dim); font-size: 11px; }
+  .tool-list .row .n { color: var(--accent); font-size: 11px; }
+  .tool-list .row .s { color: var(--fg); font-size: 11px; word-break: break-all; }
+  ul.files { margin: 0; padding-left: 18px; }
+  ul.files li { color: var(--fg); font-size: 12px; padding: 1px 0; word-break: break-all; }
+</style>
+</head>
+<body>
+  <header>
+    <span class="pulse" title="live"></span>
+    <h1>Agent View Web <span class="muted">— companion dashboard for <code>claude agents</code></span></h1>
+    <div class="counts" id="counts"></div>
+  </header>
+
+  <main>
+    <table id="sessions">
+      <thead>
+        <tr>
+          <th style="width: 130px;">Status</th>
+          <th>Session</th>
+          <th style="width: 70px;">Idle</th>
+          <th class="num" style="width: 70px;">Tools</th>
+          <th class="num" style="width: 110px;">Tokens (in/out)</th>
+          <th class="num" style="width: 70px;">Cost</th>
+          <th style="width: 120px;">Model</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div id="empty" class="empty" style="display: none;">No background sessions found in <code>~/.claude/jobs</code>.</div>
+  </main>
+
+  <aside id="drawer" aria-hidden="true">
+    <header style="display: flex; align-items: center; gap: 8px;">
+      <h2 id="d-title">Session</h2>
+      <button class="close" id="d-close" aria-label="Close">×</button>
+    </header>
+    <div class="body" id="d-body"></div>
+  </aside>
+
+<script>
+const fmtTime = (iso) => {
+  if (!iso) return "";
+  try { return new Date(iso).toLocaleTimeString([], {hour12: false}); }
+  catch (e) { return iso; }
+};
+const fmtDateTime = (iso) => {
+  if (!iso) return "";
+  try { return new Date(iso).toLocaleString(); }
+  catch (e) { return iso; }
+};
+const fmtDur = (ms) => {
+  if (ms == null || ms < 0) return "—";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m " + (s % 60) + "s";
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + "h " + (m % 60) + "m";
+  return Math.floor(h / 24) + "d " + (h % 24) + "h";
+};
+const fmtIdle = (ms) => {
+  if (ms == null || ms < 0) return "—";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m";
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + "h";
+  return Math.floor(h / 24) + "d";
+};
+const fmtNum = (n) => (n == null) ? "—" : n.toLocaleString();
+const fmtCost = (n) => (n == null) ? "—" : "$" + Number(n).toFixed(2);
+const esc = (s) => String(s == null ? "" : s)
+  .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
+async function fetchSessions() {
+  const r = await fetch("/api/sessions");
+  if (!r.ok) throw new Error("fetch failed");
+  return await r.json();
+}
+
+function statusLabel(s) {
+  const known = ["ready", "input", "working", "completed", "failed"];
+  return known.includes(s) ? s : (s || "unknown");
+}
+
+function renderRows(data) {
+  const tbody = document.getElementById("rows");
+  const empty = document.getElementById("empty");
+  const sessions = data.sessions || [];
+  if (!sessions.length) {
+    tbody.innerHTML = "";
+    empty.style.display = "block";
+    return;
+  }
+  empty.style.display = "none";
+  tbody.innerHTML = sessions.map(s => {
+    const status = statusLabel(s.status);
+    return `
+      <tr data-id="${esc(s.id)}">
+        <td>
+          <span class="dot ${esc(status)}"></span>
+          <span class="status-label">${esc(status)}</span>
+        </td>
+        <td>
+          <div class="name">${esc(s.name)}</div>
+          <div class="intent" title="${esc(s.intent)}">${esc(s.intent || s.detail || "")}</div>
+          ${s.branch ? `<div class="small branch">${esc(s.branch)}</div>` : ""}
+        </td>
+        <td>${fmtIdle(s.idle_ms)}</td>
+        <td class="num">${fmtNum(s.tool_count)}</td>
+        <td class="num">${fmtNum(s.tokens_in)} / ${fmtNum(s.tokens_out)}</td>
+        <td class="num cost">${fmtCost(s.cost)}</td>
+        <td class="small">${esc(s.model || "")}</td>
+      </tr>
+    `;
+  }).join("");
+
+  tbody.querySelectorAll("tr").forEach(tr => {
+    tr.addEventListener("click", () => openDrawer(tr.dataset.id));
+  });
+}
+
+function renderCounts(data) {
+  const c = data.counts || {};
+  const el = document.getElementById("counts");
+  const order = [
+    ["ready", "Ready"],
+    ["input", "Input"],
+    ["working", "Working"],
+    ["completed", "Completed"],
+    ["failed", "Failed"],
+  ];
+  el.innerHTML = order
+    .filter(([k]) => c[k])
+    .map(([k, label]) => `<span><span class="dot ${k}"></span>${label} <b>${c[k]}</b></span>`)
+    .join("");
+}
+
+async function openDrawer(jobId) {
+  const drawer = document.getElementById("drawer");
+  const title = document.getElementById("d-title");
+  const body = document.getElementById("d-body");
+  title.textContent = "Loading…";
+  body.innerHTML = "";
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+
+  const r = await fetch(`/api/sessions/${encodeURIComponent(jobId)}/postmortem`);
+  if (!r.ok) {
+    body.innerHTML = `<div class="empty">Session not found</div>`;
+    return;
+  }
+  const data = await r.json();
+  const row = data.row || {};
+  const tele = data.telemetry || {};
+  const tl = data.timeline || [];
+  title.innerHTML = `<span class="dot ${esc(statusLabel(row.status))}"></span> ${esc(row.name)}`;
+
+  const stats = `
+    <div class="stat-grid">
+      <div class="stat"><div class="label">Status</div><div class="value">${esc(statusLabel(row.status))}</div></div>
+      <div class="stat"><div class="label">Duration</div><div class="value">${fmtDur(row.duration_ms)}</div></div>
+      <div class="stat"><div class="label">Tools</div><div class="value">${fmtNum(tele.tool_count)}</div></div>
+      <div class="stat"><div class="label">Cost</div><div class="value cost">${fmtCost(tele.cost)}</div></div>
+      <div class="stat"><div class="label">Tokens in</div><div class="value">${fmtNum(tele.tokens_in)}</div></div>
+      <div class="stat"><div class="label">Tokens out</div><div class="value">${fmtNum(tele.tokens_out)}</div></div>
+      <div class="stat"><div class="label">Cache read</div><div class="value">${fmtNum(tele.cache_read)}</div></div>
+      <div class="stat"><div class="label">Cache write</div><div class="value">${fmtNum(tele.cache_create)}</div></div>
+    </div>
+  `;
+
+  const meta = `
+    <section class="block">
+      <h3>Intent</h3>
+      <div>${esc(row.intent || "(none)")}</div>
+    </section>
+    ${row.detail ? `
+      <section class="block">
+        <h3>Latest detail</h3>
+        <div>${esc(row.detail)}</div>
+      </section>` : ""}
+    <section class="block">
+      <h3>Meta</h3>
+      <div class="small">
+        <div>Started: ${esc(fmtDateTime(row.created_at))}</div>
+        <div>Updated: ${esc(fmtDateTime(row.updated_at))}</div>
+        <div>Branch: ${esc(row.branch || "—")}</div>
+        <div>CLI: ${esc(row.cli_version || "—")}</div>
+        <div>Cwd: ${esc(row.cwd || "—")}</div>
+        <div>Session ID: ${esc(row.session_id || "—")}</div>
+      </div>
+    </section>
+  `;
+
+  const timelineHtml = tl.length ? `
+    <section class="block">
+      <h3>State Timeline (${tl.length})</h3>
+      <div class="timeline">
+        ${tl.map(e => `
+          <div class="ev">
+            <div class="t">${esc(fmtTime(e.at))}</div>
+            <div class="s">${esc(e.state || "")}</div>
+            <div class="d">${esc(e.detail || "")}</div>
+          </div>
+        `).join("")}
+      </div>
+    </section>
+  ` : "";
+
+  const tools = tele.tool_calls || [];
+  const toolsHtml = tools.length ? `
+    <section class="block">
+      <h3>Tool calls (${tools.length})</h3>
+      <div class="tool-list">
+        ${tools.map(t => `
+          <div class="row">
+            <div class="t">${esc(fmtTime(t.ts))}</div>
+            <div class="n">${esc(t.name)}</div>
+            <div class="s">${esc(t.summary || "")}</div>
+          </div>
+        `).join("")}
+      </div>
+    </section>
+  ` : "";
+
+  const files = tele.files_touched || [];
+  const filesHtml = files.length ? `
+    <section class="block">
+      <h3>Files touched (${files.length})</h3>
+      <ul class="files">${files.map(f => `<li>${esc(f)}</li>`).join("")}</ul>
+    </section>
+  ` : "";
+
+  body.innerHTML = stats + meta + timelineHtml + toolsHtml + filesHtml;
+}
+
+document.getElementById("d-close").addEventListener("click", () => {
+  const d = document.getElementById("drawer");
+  d.classList.remove("open");
+  d.setAttribute("aria-hidden", "true");
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") document.getElementById("d-close").click();
+});
+
+async function tick() {
+  try {
+    const data = await fetchSessions();
+    renderRows(data);
+    renderCounts(data);
+  } catch (e) {
+    console.error(e);
+  }
+}
+tick();
+setInterval(tick, 2500);
+</script>
+</body>
+</html>
