@@ -5,10 +5,24 @@ directory — handy for screenshots, demos, or running against a snapshot.
 """
 
 import json
+import logging
 import os
+import re
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+
+log = logging.getLogger("agent_view_web")
+
+# A job id is the on-disk directory name under ~/.claude/jobs/. Restrict to the
+# shape Claude Code produces so a request like "../etc" can never escape JOBS_DIR
+# via path joining.
+_VALID_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def is_valid_job_id(job_id: str) -> bool:
+    return bool(job_id) and bool(_VALID_JOB_ID.match(job_id))
 
 
 def _claude_home() -> Path:
@@ -21,14 +35,21 @@ JOBS_DIR = CLAUDE_HOME / "jobs"
 PROJECTS_DIR = CLAUDE_HOME / "projects"
 DAEMON_STATUS = CLAUDE_HOME / "daemon.status.json"
 
-# Session whose state.json says "working" but the supervisor has no live worker
-# for it (after sleep, daemon restart, etc.) is demoted to "stopped" if its last
-# update is older than this. Override at startup via AGENT_VIEW_STALE_MS.
-STALE_AFTER_MS = int(os.environ.get("AGENT_VIEW_STALE_MS", 5 * 60 * 1000))
+
+def stale_after_ms() -> int:
+    """Read at call time so ``AGENT_VIEW_STALE_MS`` set after import still applies."""
+    try:
+        return int(os.environ.get("AGENT_VIEW_STALE_MS", 5 * 60 * 1000))
+    except ValueError:
+        return 5 * 60 * 1000
+
+
+# Back-compat constant for any external caller still reading the symbol.
+STALE_AFTER_MS = stale_after_ms()
 
 
 _TRANSCRIPT_INDEX: dict[str, Path] = {}
-_TRANSCRIPT_INDEX_STAMP: float = 0.0
+_TRANSCRIPT_INDEX_MTIMES: dict[Path, float] = {}
 
 
 def read_daemon_status() -> dict | None:
@@ -36,7 +57,8 @@ def read_daemon_status() -> dict | None:
         return None
     try:
         return json.loads(DAEMON_STATUS.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("daemon.status.json unreadable: %s", exc)
         return None
 
 
@@ -70,7 +92,8 @@ def iter_jobs() -> Iterator[dict]:
             continue
         try:
             state = json.loads(sp.read_text())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning("skipping %s: %s", sp, exc)
             continue
         state["_job_id"] = d.name
         state["_state_path"] = str(sp)
@@ -79,22 +102,28 @@ def iter_jobs() -> Iterator[dict]:
         yield state
 
 
-def _rebuild_transcript_index() -> None:
-    """Walk projects dir once and cache session_id -> transcript path."""
-    global _TRANSCRIPT_INDEX, _TRANSCRIPT_INDEX_STAMP
-    index: dict[str, Path] = {}
-    if PROJECTS_DIR.exists():
-        for pd in PROJECTS_DIR.iterdir():
-            if not pd.is_dir():
-                continue
-            try:
-                for entry in pd.iterdir():
-                    if entry.suffix == ".jsonl":
-                        index[entry.stem] = entry
-            except OSError:
-                continue
-    _TRANSCRIPT_INDEX = index
-    _TRANSCRIPT_INDEX_STAMP = time.time()
+def _refresh_transcript_index() -> None:
+    """Rescan only project dirs whose mtime changed since last visit."""
+    if not PROJECTS_DIR.exists():
+        return
+    try:
+        project_dirs = [p for p in PROJECTS_DIR.iterdir() if p.is_dir()]
+    except OSError:
+        return
+    for pd in project_dirs:
+        try:
+            mtime = pd.stat().st_mtime
+        except OSError:
+            continue
+        if _TRANSCRIPT_INDEX_MTIMES.get(pd) == mtime:
+            continue
+        try:
+            for entry in pd.iterdir():
+                if entry.suffix == ".jsonl":
+                    _TRANSCRIPT_INDEX[entry.stem] = entry
+        except OSError:
+            continue
+        _TRANSCRIPT_INDEX_MTIMES[pd] = mtime
 
 
 def find_transcript(session_id: str) -> Path | None:
@@ -103,28 +132,32 @@ def find_transcript(session_id: str) -> Path | None:
     cached = _TRANSCRIPT_INDEX.get(session_id)
     if cached and cached.exists():
         return cached
-    # On miss, rebuild — but at most every 5 seconds.
-    if time.time() - _TRANSCRIPT_INDEX_STAMP > 5:
-        _rebuild_transcript_index()
-        cached = _TRANSCRIPT_INDEX.get(session_id)
-        if cached and cached.exists():
-            return cached
+    _refresh_transcript_index()
+    cached = _TRANSCRIPT_INDEX.get(session_id)
+    if cached and cached.exists():
+        return cached
     return None
 
 
 def request_stop(job_id: str) -> bool:
-    """Drop a STOP sentinel in the job directory.
+    """Drop a STOP sentinel in the job directory, atomically.
 
     The supervisor watches its job directories and stops a session when this
     file appears. Returns True if the sentinel was written.
     """
-    if not job_id:
+    if not is_valid_job_id(job_id):
         return False
     d = JOBS_DIR / job_id
     if not d.is_dir():
         return False
+    final = d / "STOP"
+    payload = json.dumps({"requestedAt": time.time()})
     try:
-        (d / "STOP").write_text(json.dumps({"requestedAt": time.time()}))
+        fd, tmp = tempfile.mkstemp(prefix=".STOP.", dir=str(d))
+        with os.fdopen(fd, "w") as f:
+            f.write(payload)
+        os.replace(tmp, final)
         return True
-    except OSError:
+    except OSError as exc:
+        log.warning("could not write STOP for %s: %s", job_id, exc)
         return False

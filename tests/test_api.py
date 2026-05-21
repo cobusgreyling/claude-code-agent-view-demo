@@ -1,10 +1,17 @@
 """End-to-end tests for the FastAPI app, driven by samples/.claude fixtures."""
 
+import json
 from pathlib import Path
 
 
 def _by_id(rows, jid):
     return next(r for r in rows if r["id"] == jid)
+
+
+def _invalidate_snapshot():
+    """Force the next request to re-collect rather than return cached data."""
+    import agent_view_web.app as app_mod
+    app_mod._SNAPSHOT["as_of"] = 0
 
 
 def test_sessions_lists_all_sample_jobs(client):
@@ -123,3 +130,103 @@ def test_index_html_served(client):
     r = client.get("/")
     assert r.status_code == 200
     assert "Agent View Web" in r.text
+
+
+def test_healthz_open_without_token(client):
+    assert client.get("/healthz").json() == {"ok": True}
+
+
+def test_healthz_does_not_require_token(token_client):
+    tc, _ = token_client
+    assert tc.get("/healthz").status_code == 200
+
+
+def test_pagination_limit_and_offset(client):
+    first_two = client.get("/api/sessions?limit=2&offset=0").json()
+    assert len(first_two["sessions"]) == 2
+    assert first_two["total"] == 5
+    assert first_two["limit"] == 2
+    assert first_two["offset"] == 0
+    last_one = client.get("/api/sessions?limit=2&offset=4").json()
+    assert len(last_one["sessions"]) == 1
+
+
+def test_summary_accepts_filters(client):
+    base = client.get("/api/summary").json()
+    only_done = client.get("/api/summary?status=completed").json()
+    assert only_done["session_count"] <= base["session_count"]
+    assert only_done["counts"]["completed"] == 1
+    assert only_done["counts"]["working"] == 0
+
+
+def test_stop_rejects_path_traversal_in_job_id(client, claude_home: Path):
+    """An attacker-supplied job_id with disallowed characters must not write outside JOBS_DIR."""
+    sibling = claude_home / "jobs" / "STOP"  # would-be target if the regex were missing
+    assert not sibling.exists()
+    r = client.post("/api/sessions/abc..xyz/stop")
+    assert r.status_code == 400
+    assert not sibling.exists()
+
+
+def test_postmortem_rejects_invalid_job_id(client):
+    assert client.get("/api/sessions/abc..xyz/postmortem").status_code == 400
+
+
+def _first_sse_chunk(status=None, since=None, branch=None):
+    """Drive the SSE handler in-process. ``TestClient.stream`` does not deliver
+    SSE chunks incrementally to a synchronous caller, so we run the route's
+    async generator directly."""
+    import asyncio
+
+    from agent_view_web import app as app_mod
+
+    class FakeRequest:
+        async def is_disconnected(self):
+            return False
+
+    async def run():
+        response = await app_mod.sessions_stream(
+            FakeRequest(),
+            interval=0.05,
+            status=status,
+            since=since,
+            branch=branch,
+        )
+        async for chunk in response.body_iterator:
+            return chunk
+
+    return asyncio.run(run())
+
+
+def test_sse_stream_emits_initial_payload(client):
+    chunk = _first_sse_chunk()
+    assert chunk.startswith("data: ")
+    payload = json.loads(chunk[len("data: "):].rstrip("\n"))
+    assert "sessions" in payload
+    assert payload["total"] == len(payload["sessions"])
+
+
+def test_sse_stream_respects_status_filter(client):
+    chunk = _first_sse_chunk(status="completed")
+    payload = json.loads(chunk[len("data: "):].rstrip("\n"))
+    ids = {s["id"] for s in payload["sessions"]}
+    assert ids == {"d4e5f6a7"}
+
+
+def test_stale_after_env_read_at_call_time(client, claude_home, monkeypatch):
+    """The CLI sets AGENT_VIEW_STALE_MS after import; the lazy reader must
+    pick it up on the next request instead of freezing at module load."""
+    # Pin the sample's updatedAt to a date that is definitely in the past so
+    # idle_ms is unambiguously huge regardless of when the test runs.
+    sp = claude_home / "jobs" / "a1b2c3d4" / "state.json"
+    state = json.loads(sp.read_text())
+    state["updatedAt"] = "2020-01-01T00:00:00.000Z"
+    sp.write_text(json.dumps(state))
+
+    a1 = _by_id(client.get("/api/sessions").json()["sessions"], "a1b2c3d4")
+    assert a1["status"] == "working"  # conftest set stale_after huge
+
+    monkeypatch.setenv("AGENT_VIEW_STALE_MS", "1")
+    _invalidate_snapshot()
+    a1b = _by_id(client.get("/api/sessions").json()["sessions"], "a1b2c3d4")
+    assert a1b["status"] == "stopped"

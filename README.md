@@ -13,8 +13,8 @@ Agent View tells you *what is running*. This tells you *what each session has co
 - **Post-mortem drawer** — click any row. Get the full state timeline, every tool call with arguments, every file touched, total duration, and a cost breakdown.
 - **Stop a session** from the drawer — drops a `STOP` sentinel the supervisor picks up.
 - **Per-message cost** — sessions that mix models (Haiku for compaction, Sonnet/Opus for the loop) get billed correctly per message.
-- **Search / filter / rollup** — `/api/sessions?status=…&branch=…&since=…` and `/api/summary` with cost-by-day, by-branch, by-model.
-- **Live updates over SSE** — the dashboard subscribes to `/api/sessions/stream`; polling is the fallback.
+- **Search / filter / rollup** — `/api/sessions?status=…&branch=…&since=…&limit=&offset=` and `/api/summary` (with the same filters) for cost-by-day, by-branch, by-model.
+- **Live updates over SSE** — the dashboard subscribes to `/api/sessions/stream`; the stream honours the same filters and ships a heartbeat so proxies don't kill it. Polling is the fallback.
 - **LAN-reachable with auth** — `--bind` exposes it on 0.0.0.0 and requires a token; triage from your phone without leaking transcripts.
 
 No daemon. No DB. Reads the same on-disk state the supervisor writes; nothing is captured separately.
@@ -82,13 +82,16 @@ Status buckets: **Ready / Input / Working / Completed / Stopped / Failed**.
 
 | Endpoint | Method | Notes |
 |---|---|---|
-| `/api/sessions` | GET | `?status=working,input`, `?branch=…`, `?since=2026-05-21T08:00:00Z` |
-| `/api/sessions/stream` | GET | Server-sent events; same payload as `/api/sessions` |
-| `/api/sessions/{id}/postmortem` | GET | Timeline + full telemetry |
-| `/api/sessions/{id}/stop` | POST | Writes a `STOP` sentinel in the job dir |
-| `/api/summary` | GET | Total cost, plus rollups by day / branch / model / cwd |
+| `/api/sessions` | GET | `?status=working,input`, `?branch=…`, `?since=2026-05-21T08:00:00Z`, `?limit=N&offset=M` (defaults: limit=500, offset=0). Response includes `total` and `as_of`. |
+| `/api/sessions/stream` | GET | Server-sent events; same payload and filters as `/api/sessions`. Sends `: ping` heartbeats at least every 15 s. |
+| `/api/sessions/{id}/postmortem` | GET | Timeline + full telemetry. `{id}` must match `^[A-Za-z0-9][A-Za-z0-9_-]*$`. |
+| `/api/sessions/{id}/stop` | POST | Atomically writes a `STOP` sentinel in the job dir. Same `{id}` shape rule as above. |
+| `/api/summary` | GET | Total cost, plus rollups by day / branch / model / cwd. Accepts the same `status` / `branch` / `since` filters as `/api/sessions`. |
+| `/healthz` | GET | Liveness probe — open, no token required. |
 
-If `AGENT_VIEW_TOKEN` is set, every endpoint requires `Authorization: Bearer <token>` or `?token=<token>`.
+If `AGENT_VIEW_TOKEN` is set, every endpoint except `/healthz` requires `Authorization: Bearer <token>` or `?token=<token>`.
+
+Snapshots of the on-disk state are reused across concurrent requests for one second, so an extra SSE subscriber does not multiply the filesystem walk.
 
 ## Demo mode
 
@@ -102,7 +105,17 @@ The repo ships a `samples/` tree with five fake sessions across every status buc
 
 ## Notes on cost
 
-`agent_view_web/pricing.py` holds approximate Anthropic API rates per million tokens. Override the dict for your exact pricing. Cost is computed **per assistant message** using each message's own `model`, so sessions that switch between Opus/Sonnet/Haiku mid-run are billed correctly. Cache reads and cache writes are billed separately.
+`agent_view_web/pricing.py` ships approximate Anthropic API rates per million tokens. To keep billing accurate without forking, point `AGENT_VIEW_PRICING` at a JSON file shaped like:
+
+```json
+{
+  "claude-opus-4-7":   [15.0, 75.0, 18.75, 1.50],
+  "claude-sonnet-4-6": [3.0,  15.0, 3.75,  0.30],
+  "claude-haiku-4-5":  [0.80, 4.0,  1.00,  0.08]
+}
+```
+
+Tuple order is `(input, output, cache_write, cache_read)`. Entries replace the matching defaults; anything not listed keeps its built-in rate. Cost is computed **per assistant message** using each message's own `model`, so sessions that switch between Opus/Sonnet/Haiku mid-run are billed correctly. A one-time warning is logged the first time an unknown model is seen (it then bills at a fallback rate).
 
 ## Development
 

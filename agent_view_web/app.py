@@ -3,9 +3,12 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
+import threading
 import time
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -13,12 +16,39 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from . import state as state_mod
-from .state import find_transcript, iter_jobs, live_worker_keys, request_stop
+from .state import (
+    find_transcript,
+    is_valid_job_id,
+    iter_jobs,
+    live_worker_keys,
+    request_stop,
+)
 from .telemetry import analyze_transcript
 
-app = FastAPI(title="Agent View Web", docs_url=None, redoc_url=None)
+log = logging.getLogger("agent_view_web")
 
 STATIC_DIR = Path(__file__).parent / "static"
+_INDEX_HTML: str | None = None  # cached on lifespan startup
+
+
+def _load_index_html() -> str:
+    p = STATIC_DIR / "index.html"
+    try:
+        return p.read_text()
+    except OSError as exc:
+        log.warning("index.html unreadable at %s: %s", p, exc)
+        return "<!doctype html><title>Agent View Web</title><p>index.html missing</p>"
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global _INDEX_HTML
+    _INDEX_HTML = _load_index_html()
+    yield
+
+
+app = FastAPI(title="Agent View Web", docs_url=None, redoc_url=None, lifespan=_lifespan)
+
 
 STATUS_BUCKETS = {
     "done": "completed",
@@ -37,6 +67,8 @@ STATUS_BUCKETS = {
     "ready": "ready",
     "pending_review": "ready",
 }
+
+DEFAULT_LIMIT = 500
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +115,7 @@ def _derive_status(state: dict, live_keys: set[str], idle_ms: int | None) -> str
         job_id = state.get("_job_id")
         session_id = state.get("sessionId")
         is_live = (job_id in live_keys) or (session_id in live_keys)
-        if not is_live and (idle_ms is None or idle_ms > state_mod.STALE_AFTER_MS):
+        if not is_live and (idle_ms is None or idle_ms > state_mod.stale_after_ms()):
             return "stopped"
     return bucket
 
@@ -159,7 +191,37 @@ def _collect_rows() -> list[dict]:
     return rows
 
 
-def _apply_filters(rows: list[dict], status: str | None, since: str | None, branch: str | None) -> list[dict]:
+# ---------------------------------------------------------------------------
+# Snapshot cache: keeps the cost of /api/sessions bounded when SSE has several
+# subscribers. One filesystem walk per TTL window, fanned out to every caller.
+# ---------------------------------------------------------------------------
+
+_SNAPSHOT_LOCK = threading.Lock()
+_SNAPSHOT: dict = {"rows": [], "as_of": 0}
+SNAPSHOT_TTL_MS = 1000
+
+
+def _snapshot_rows() -> tuple[list[dict], int]:
+    now = _now_ms()
+    if _SNAPSHOT["as_of"] and now - _SNAPSHOT["as_of"] < SNAPSHOT_TTL_MS:
+        return _SNAPSHOT["rows"], _SNAPSHOT["as_of"]
+    with _SNAPSHOT_LOCK:
+        now = _now_ms()
+        if _SNAPSHOT["as_of"] and now - _SNAPSHOT["as_of"] < SNAPSHOT_TTL_MS:
+            return _SNAPSHOT["rows"], _SNAPSHOT["as_of"]
+        rows = _collect_rows()
+        as_of = _now_ms()
+        _SNAPSHOT["rows"] = rows
+        _SNAPSHOT["as_of"] = as_of
+        return rows, as_of
+
+
+def _apply_filters(
+    rows: list[dict],
+    status: str | None,
+    since: str | None,
+    branch: str | None,
+) -> list[dict]:
     out = rows
     if status:
         wanted = {s.strip().lower() for s in status.split(",") if s.strip()}
@@ -188,18 +250,38 @@ def _counts(rows: list[dict]) -> dict[str, int]:
 # Endpoints
 # ---------------------------------------------------------------------------
 
+@app.get("/healthz")
+def healthz():
+    """Cheap liveness probe. Does not touch ``~/.claude`` or require a token."""
+    return {"ok": True}
+
+
 @app.get("/api/sessions", dependencies=[Depends(require_token)])
 def list_sessions(
     status: str | None = Query(None, description="Comma-separated status filter"),
     since: str | None = Query(None, description="ISO8601; only rows updated at/after"),
     branch: str | None = Query(None, description="Substring match on worktree branch"),
+    limit: int = Query(DEFAULT_LIMIT, ge=1, le=10_000),
+    offset: int = Query(0, ge=0),
 ):
-    rows = _apply_filters(_collect_rows(), status, since, branch)
-    return {"sessions": rows, "counts": _counts(rows), "as_of": _now_ms()}
+    rows, as_of = _snapshot_rows()
+    filtered = _apply_filters(rows, status, since, branch)
+    total = len(filtered)
+    page = filtered[offset : offset + limit]
+    return {
+        "sessions": page,
+        "counts": _counts(filtered),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "as_of": as_of,
+    }
 
 
 @app.get("/api/sessions/{job_id}/postmortem", dependencies=[Depends(require_token)])
 def postmortem(job_id: str):
+    if not is_valid_job_id(job_id):
+        raise HTTPException(400, "Invalid job id")
     target = None
     for st in iter_jobs():
         if st["_job_id"] == job_id:
@@ -236,14 +318,21 @@ def postmortem(job_id: str):
 
 @app.post("/api/sessions/{job_id}/stop", dependencies=[Depends(require_token)])
 def stop_session(job_id: str):
+    if not is_valid_job_id(job_id):
+        raise HTTPException(400, "Invalid job id")
     if not request_stop(job_id):
         raise HTTPException(404, "Session not found")
     return {"ok": True, "job_id": job_id}
 
 
 @app.get("/api/summary", dependencies=[Depends(require_token)])
-def summary():
-    rows = _collect_rows()
+def summary(
+    status: str | None = Query(None, description="Comma-separated status filter"),
+    since: str | None = Query(None, description="ISO8601; only rows updated at/after"),
+    branch: str | None = Query(None, description="Substring match on worktree branch"),
+):
+    rows, as_of = _snapshot_rows()
+    rows = _apply_filters(rows, status, since, branch)
     by_day: dict[str, float] = defaultdict(float)
     by_branch: dict[str, float] = defaultdict(float)
     by_model: dict[str, float] = defaultdict(float)
@@ -277,25 +366,48 @@ def summary():
         "by_branch": _sorted(by_branch),
         "by_model": _sorted(by_model),
         "by_cwd": _sorted(by_cwd),
-        "as_of": _now_ms(),
+        "as_of": as_of,
     }
 
 
+HEARTBEAT_MS = 15_000
+
+
 @app.get("/api/sessions/stream", dependencies=[Depends(require_token)])
-async def sessions_stream(request: Request, interval: float = 2.5):
-    """Server-sent events: pushes the same payload as /api/sessions every `interval` seconds."""
+async def sessions_stream(
+    request: Request,
+    interval: float = 2.5,
+    status: str | None = Query(None),
+    since: str | None = Query(None),
+    branch: str | None = Query(None),
+):
+    """SSE stream: same shape as ``/api/sessions``, honours the same filters,
+    and emits a comment heartbeat at least every 15s so proxies don't kill the
+    connection. All subscribers share a single ``_snapshot_rows`` walk."""
 
     async def gen():
         last_payload = None
+        last_emit = _now_ms()
         while True:
             if await request.is_disconnected():
                 return
-            rows = _collect_rows()
-            payload = {"sessions": rows, "counts": _counts(rows), "as_of": _now_ms()}
+            rows, as_of = _snapshot_rows()
+            filtered = _apply_filters(rows, status, since, branch)
+            payload = {
+                "sessions": filtered,
+                "counts": _counts(filtered),
+                "total": len(filtered),
+                "as_of": as_of,
+            }
             blob = json.dumps(payload, default=str)
+            now = _now_ms()
             if blob != last_payload:
                 last_payload = blob
+                last_emit = now
                 yield f"data: {blob}\n\n"
+            elif now - last_emit >= HEARTBEAT_MS:
+                last_emit = now
+                yield ": ping\n\n"
             await asyncio.sleep(max(0.25, float(interval)))
 
     return StreamingResponse(
@@ -307,7 +419,7 @@ async def sessions_stream(request: Request, interval: float = 2.5):
 
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_token)])
 def index():
-    return HTMLResponse((STATIC_DIR / "index.html").read_text())
+    return HTMLResponse(_INDEX_HTML if _INDEX_HTML is not None else _load_index_html())
 
 
 @app.exception_handler(HTTPException)

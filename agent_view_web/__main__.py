@@ -7,6 +7,8 @@ import sys
 
 import uvicorn
 
+from . import __version__
+
 
 def _is_loopback(host: str) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
@@ -14,6 +16,7 @@ def _is_loopback(host: str) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="agent_view_web")
+    parser.add_argument("--version", action="version", version=f"agent-view-web {__version__}")
     parser.add_argument("--host", default="127.0.0.1",
                         help="Interface to bind. Default 127.0.0.1.")
     parser.add_argument("--port", type=int, default=7777)
