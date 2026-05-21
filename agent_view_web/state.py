@@ -1,12 +1,52 @@
-"""Discover and read background session state from ~/.claude/jobs."""
+"""Discover and read background session state from ~/.claude/jobs.
+
+Set ``AGENT_VIEW_CLAUDE_HOME`` to point the dashboard at a different state
+directory — handy for screenshots, demos, or running against a snapshot.
+"""
 
 import json
+import os
 from pathlib import Path
 from typing import Iterator
 
-CLAUDE_HOME = Path.home() / ".claude"
+
+def _claude_home() -> Path:
+    override = os.environ.get("AGENT_VIEW_CLAUDE_HOME")
+    return Path(override).expanduser() if override else Path.home() / ".claude"
+
+
+CLAUDE_HOME = _claude_home()
 JOBS_DIR = CLAUDE_HOME / "jobs"
 PROJECTS_DIR = CLAUDE_HOME / "projects"
+DAEMON_STATUS = CLAUDE_HOME / "daemon.status.json"
+
+
+def read_daemon_status() -> dict | None:
+    if not DAEMON_STATUS.exists():
+        return None
+    try:
+        return json.loads(DAEMON_STATUS.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def live_worker_keys() -> set[str]:
+    """Return the set of session/job identifiers the supervisor reports as live workers."""
+    status = read_daemon_status()
+    if not status:
+        return set()
+    workers = status.get("workers") or {}
+    if not isinstance(workers, dict):
+        return set()
+    keys: set[str] = set()
+    for key, val in workers.items():
+        keys.add(str(key))
+        if isinstance(val, dict):
+            for k in ("sessionId", "jobId", "daemonShort", "id"):
+                v = val.get(k)
+                if v:
+                    keys.add(str(v))
+    return keys
 
 
 def iter_jobs() -> Iterator[dict]:

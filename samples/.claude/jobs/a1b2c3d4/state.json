@@ -1,0 +1,18 @@
+{
+  "state": "active",
+  "tempo": "active",
+  "detail": "Editing src/cache/lru.ts — running test suite",
+  "inFlight": { "tasks": 1, "queued": 0, "kinds": ["Edit"] },
+  "intent": "refactor LRU cache to drop expired entries on read instead of on write",
+  "name": "refactor-cache-eviction",
+  "nameSource": "auto",
+  "sessionId": "a1b2c3d4-0000-4000-8000-000000000001",
+  "daemonShort": "a1b2c3d4",
+  "cliVersion": "2.1.144",
+  "cwd": "/Users/demo/projects/web-app",
+  "createdAt": "2026-05-21T09:42:11.000Z",
+  "updatedAt": "2026-05-21T11:06:18.000Z",
+  "backend": "daemon",
+  "worktreePath": "/Users/demo/projects/web-app/.claude/worktrees/refactor-cache",
+  "worktreeBranch": "worktree-refactor-cache"
+}

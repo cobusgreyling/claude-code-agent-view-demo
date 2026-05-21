@@ -1,5 +1,7 @@
 # Agent View Web
 
+![Agent View Web — dashboard with post-mortem drawer](images/hero.jpg)
+
 Web companion for Claude Code's `claude agents` Agent View — same rows, one extra column the TUI doesn't show, and a per-session **post-mortem drawer**.
 
 Agent View tells you *what is running*. This tells you *what each session has cost, how many tools it has burned, and exactly what it did*.
@@ -51,7 +53,19 @@ python -m agent_view_web --port 8088
 | `~/.claude/jobs/<short-id>/timeline.jsonl` | State transition history (drawer timeline) |
 | `~/.claude/projects/.../<session-id>.jsonl` | Tool calls, token usage, files touched, model |
 
-Status buckets map cleanly to Agent View's terms: **Ready / Input / Working / Completed / Failed**.
+Status buckets: **Ready / Input / Working / Completed / Stopped / Failed**.
+
+`Stopped` is the bucket that isn't in the TUI: a session whose `state.json` still says `working` but the supervisor's `daemon.status.json` has no live worker for it (typical after sleep, daemon restart, or an abandoned session). The dashboard cross-checks the two and demotes stale "working" rows to "stopped" so the count is honest.
+
+## Demo mode
+
+Point the dashboard at a different `~/.claude` directory with the `AGENT_VIEW_CLAUDE_HOME` env var:
+
+```bash
+AGENT_VIEW_CLAUDE_HOME="$(pwd)/samples/.claude" python -m agent_view_web
+```
+
+The repo ships a `samples/` tree with five fake sessions across every status bucket — useful for screenshots, demos, or development without leaking real session data.
 
 ## Notes on cost
 

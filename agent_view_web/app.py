@@ -8,41 +8,47 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 
-from .state import find_transcript, iter_jobs
+from .state import find_transcript, iter_jobs, live_worker_keys
 from .telemetry import analyze_transcript
 
 app = FastAPI(title="Agent View Web", docs_url=None, redoc_url=None)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
+STALE_AFTER_MS = 5 * 60 * 1000  # working sessions older than this with no daemon worker → stopped
 
 STATUS_BUCKETS = {
     "done": "completed",
     "completed": "completed",
     "failed": "failed",
     "error": "failed",
-    "stopped": "completed",
-    "cancelled": "completed",
-    "canceled": "completed",
+    "stopped": "stopped",
+    "cancelled": "stopped",
+    "canceled": "stopped",
     "active": "working",
     "busy": "working",
     "running": "working",
     "queued": "working",
+    "working": "working",
     "waiting": "input",
     "ready": "ready",
     "pending_review": "ready",
 }
 
 
-def _derive_status(state: dict) -> str:
+def _derive_status(state: dict, live_keys: set[str], idle_ms: int | None) -> str:
     s = (state.get("state") or "").lower()
     tempo = (state.get("tempo") or "").lower()
     bucket = STATUS_BUCKETS.get(s)
-    if bucket:
-        return bucket
-    if tempo == "active":
-        return "working"
-    return s or "unknown"
+    if not bucket:
+        bucket = "working" if tempo == "active" else (s or "unknown")
+    if bucket == "working":
+        job_id = state.get("_job_id")
+        session_id = state.get("sessionId")
+        is_live = (job_id in live_keys) or (session_id in live_keys)
+        if not is_live and (idle_ms is None or idle_ms > STALE_AFTER_MS):
+            return "stopped"
+    return bucket
 
 
 def _now_ms() -> int:
@@ -58,7 +64,7 @@ def _parse_iso(value):
         return None
 
 
-def _session_row(state: dict) -> dict:
+def _session_row(state: dict, live_keys: set[str] | None = None) -> dict:
     job_id = state["_job_id"]
     updated_ms = _parse_iso(state.get("updatedAt"))
     created_ms = _parse_iso(state.get("createdAt"))
@@ -66,13 +72,14 @@ def _session_row(state: dict) -> dict:
     duration_ms = (
         (updated_ms - created_ms) if (updated_ms and created_ms) else None
     )
+    keys = live_keys if live_keys is not None else live_worker_keys()
     return {
         "id": job_id,
         "session_id": state.get("sessionId"),
         "name": state.get("name") or job_id,
         "intent": state.get("intent") or "",
         "detail": state.get("detail") or "",
-        "status": _derive_status(state),
+        "status": _derive_status(state, keys, idle_ms),
         "raw_state": state.get("state"),
         "tempo": state.get("tempo"),
         "branch": state.get("worktreeBranch") or "",
@@ -107,14 +114,15 @@ def _augment_with_telemetry(row: dict, session_id: str) -> dict:
 @app.get("/api/sessions")
 def list_sessions():
     rows = []
+    live_keys = live_worker_keys()
     for state in iter_jobs():
-        row = _session_row(state)
+        row = _session_row(state, live_keys)
         sid = state.get("sessionId")
         if sid:
             _augment_with_telemetry(row, sid)
         rows.append(row)
     rows.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
-    counts = {"ready": 0, "input": 0, "working": 0, "completed": 0, "failed": 0}
+    counts = {"ready": 0, "input": 0, "working": 0, "completed": 0, "stopped": 0, "failed": 0}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     return {"sessions": rows, "counts": counts, "as_of": _now_ms()}

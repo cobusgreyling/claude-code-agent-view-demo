@@ -48,6 +48,7 @@
   .dot.input { background: var(--input); }
   .dot.working { background: var(--working); animation: pulse 1.4s infinite ease-in-out; }
   .dot.completed { background: var(--completed); }
+  .dot.stopped { background: var(--failed); opacity: 0.55; }
   .dot.failed { background: var(--failed); }
   .dot.unknown { background: var(--dim); }
   .status-label { text-transform: uppercase; font-size: 11px; letter-spacing: 0.08em; }
@@ -180,7 +181,7 @@ async function fetchSessions() {
 }
 
 function statusLabel(s) {
-  const known = ["ready", "input", "working", "completed", "failed"];
+  const known = ["ready", "input", "working", "completed", "stopped", "failed"];
   return known.includes(s) ? s : (s || "unknown");
 }
 
@@ -229,6 +230,7 @@ function renderCounts(data) {
     ["input", "Input"],
     ["working", "Working"],
     ["completed", "Completed"],
+    ["stopped", "Stopped"],
     ["failed", "Failed"],
   ];
   el.innerHTML = order
@@ -237,7 +239,22 @@ function renderCounts(data) {
     .join("");
 }
 
+let currentDrawerId = null;
+let lastDrawerFingerprint = null;
+
+function drawerFingerprint(data) {
+  const r = data.row || {};
+  const t = data.telemetry || {};
+  return [
+    r.status, r.updated_at,
+    t.tool_count, t.tokens_in, t.tokens_out, t.cache_read,
+    (data.timeline || []).length,
+  ].join("|");
+}
+
 async function openDrawer(jobId) {
+  currentDrawerId = jobId;
+  lastDrawerFingerprint = null;
   const drawer = document.getElementById("drawer");
   const title = document.getElementById("d-title");
   const body = document.getElementById("d-body");
@@ -245,17 +262,35 @@ async function openDrawer(jobId) {
   body.innerHTML = "";
   drawer.classList.add("open");
   drawer.setAttribute("aria-hidden", "false");
+  await refreshDrawer();
+}
 
+async function refreshDrawer() {
+  if (!currentDrawerId) return;
+  const jobId = currentDrawerId;
   const r = await fetch(`/api/sessions/${encodeURIComponent(jobId)}/postmortem`);
   if (!r.ok) {
-    body.innerHTML = `<div class="empty">Session not found</div>`;
+    document.getElementById("d-body").innerHTML = `<div class="empty">Session not found</div>`;
     return;
   }
   const data = await r.json();
+  if (currentDrawerId !== jobId) return; // user opened a different one mid-flight
+  const fp = drawerFingerprint(data);
+  if (fp === lastDrawerFingerprint) return; // no change since last render
+  lastDrawerFingerprint = fp;
+  renderDrawer(data);
+}
+
+function renderDrawer(data) {
+  const title = document.getElementById("d-title");
+  const body = document.getElementById("d-body");
   const row = data.row || {};
   const tele = data.telemetry || {};
   const tl = data.timeline || [];
-  title.innerHTML = `<span class="dot ${esc(statusLabel(row.status))}"></span> ${esc(row.name)}`;
+  title.innerHTML = `<span class="dot ${esc(statusLabel(row.status))}"></span> ${esc(row.name)} <span class="small" style="color:var(--dim);margin-left:8px;">live</span>`;
+
+  const prevBodyScroll = body.scrollTop;
+  const prevToolScroll = (body.querySelector(".tool-list") || {}).scrollTop || 0;
 
   const stats = `
     <div class="stat-grid">
@@ -333,15 +368,22 @@ async function openDrawer(jobId) {
   ` : "";
 
   body.innerHTML = stats + meta + timelineHtml + toolsHtml + filesHtml;
+  body.scrollTop = prevBodyScroll;
+  const tl_el = body.querySelector(".tool-list");
+  if (tl_el) tl_el.scrollTop = prevToolScroll;
 }
 
-document.getElementById("d-close").addEventListener("click", () => {
+function closeDrawer() {
+  currentDrawerId = null;
+  lastDrawerFingerprint = null;
   const d = document.getElementById("drawer");
   d.classList.remove("open");
   d.setAttribute("aria-hidden", "true");
-});
+}
+
+document.getElementById("d-close").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") document.getElementById("d-close").click();
+  if (e.key === "Escape") closeDrawer();
 });
 
 async function tick() {
@@ -349,12 +391,23 @@ async function tick() {
     const data = await fetchSessions();
     renderRows(data);
     renderCounts(data);
+    if (currentDrawerId) {
+      await refreshDrawer();
+    }
   } catch (e) {
     console.error(e);
   }
 }
-tick();
-setInterval(tick, 2500);
+async function init() {
+  await tick();
+  const params = new URLSearchParams(window.location.search);
+  const openId = params.get("open");
+  if (openId) {
+    await openDrawer(openId);
+  }
+  setInterval(tick, 2500);
+}
+init();
 </script>
 </body>
 </html>

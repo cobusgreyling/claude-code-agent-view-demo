@@ -1,0 +1,18 @@
+{
+  "state": "failed",
+  "tempo": "settled",
+  "detail": "Migration failed: lock timeout on users table after 30s. Rolled back.",
+  "inFlight": { "tasks": 0, "queued": 0, "kinds": [] },
+  "intent": "run the user-schema migration and verify row counts",
+  "name": "migrate-users-schema",
+  "nameSource": "auto",
+  "sessionId": "e5f6a7b8-0000-4000-8000-000000000005",
+  "daemonShort": "e5f6a7b8",
+  "cliVersion": "2.1.144",
+  "cwd": "/Users/demo/projects/api",
+  "createdAt": "2026-05-21T06:14:08.000Z",
+  "updatedAt": "2026-05-21T06:17:45.000Z",
+  "backend": "daemon",
+  "worktreePath": "/Users/demo/projects/api/.claude/worktrees/migrate-users-schema",
+  "worktreeBranch": "worktree-migrate-users-schema"
+}

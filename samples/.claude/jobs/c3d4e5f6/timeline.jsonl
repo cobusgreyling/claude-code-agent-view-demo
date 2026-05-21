@@ -1,0 +1,5 @@
+{"at":"2026-05-21T08:11:55.000Z","state":"active","detail":"Started — exploring src/api to map the request pipeline"}
+{"at":"2026-05-21T08:14:21.000Z","state":"active","detail":"Drafting tracing middleware; chose opentelemetry-instrumentation-fastapi"}
+{"at":"2026-05-21T08:31:48.000Z","state":"active","detail":"Wired W3C traceparent propagation through the queue worker"}
+{"at":"2026-05-21T09:02:11.000Z","state":"active","detail":"Tests passing locally; running full suite"}
+{"at":"2026-05-21T10:33:09.000Z","state":"ready","detail":"Opened PR #482 — adds OpenTelemetry tracing to the request pipeline"}
