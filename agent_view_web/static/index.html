@@ -103,6 +103,12 @@
   .tool-list .row .s { color: var(--fg); font-size: 11px; word-break: break-all; }
   ul.files { margin: 0; padding-left: 18px; }
   ul.files li { color: var(--fg); font-size: 12px; padding: 1px 0; word-break: break-all; }
+
+  .stop-btn { margin-left: 8px; background: transparent; border: 1px solid var(--failed);
+    color: var(--failed); padding: 2px 10px; border-radius: 3px; cursor: pointer;
+    font: inherit; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; }
+  .stop-btn:hover:not(:disabled) { background: var(--failed); color: var(--bg); }
+  .stop-btn:disabled { opacity: 0.5; cursor: default; }
 </style>
 </head>
 <body>
@@ -174,10 +180,19 @@ const fmtCost = (n) => (n == null) ? "—" : "$" + Number(n).toFixed(2);
 const esc = (s) => String(s == null ? "" : s)
   .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
+const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
+const authQuery = TOKEN ? `?token=${encodeURIComponent(TOKEN)}` : "";
+const authHeaders = TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {};
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {}, authHeaders);
+  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  if (!r.ok) throw new Error(`fetch ${path} failed: ${r.status}`);
+  return r;
+}
+
 async function fetchSessions() {
-  const r = await fetch("/api/sessions");
-  if (!r.ok) throw new Error("fetch failed");
-  return await r.json();
+  return (await api("/api/sessions")).json();
 }
 
 function statusLabel(s) {
@@ -268,7 +283,13 @@ async function openDrawer(jobId) {
 async function refreshDrawer() {
   if (!currentDrawerId) return;
   const jobId = currentDrawerId;
-  const r = await fetch(`/api/sessions/${encodeURIComponent(jobId)}/postmortem`);
+  let r;
+  try {
+    r = await api(`/api/sessions/${encodeURIComponent(jobId)}/postmortem`);
+  } catch (e) {
+    document.getElementById("d-body").innerHTML = `<div class="empty">Session not found</div>`;
+    return;
+  }
   if (!r.ok) {
     document.getElementById("d-body").innerHTML = `<div class="empty">Session not found</div>`;
     return;
@@ -287,7 +308,9 @@ function renderDrawer(data) {
   const row = data.row || {};
   const tele = data.telemetry || {};
   const tl = data.timeline || [];
-  title.innerHTML = `<span class="dot ${esc(statusLabel(row.status))}"></span> ${esc(row.name)} <span class="small" style="color:var(--dim);margin-left:8px;">live</span>`;
+  const stopBtn = (row.status === "working" || row.status === "input")
+    ? `<button id="d-stop" class="stop-btn">Stop</button>` : "";
+  title.innerHTML = `<span class="dot ${esc(statusLabel(row.status))}"></span> ${esc(row.name)} <span class="small" style="color:var(--dim);margin-left:8px;">live</span> ${stopBtn}`;
 
   const prevBodyScroll = body.scrollTop;
   const prevToolScroll = (body.querySelector(".tool-list") || {}).scrollTop || 0;
@@ -371,6 +394,25 @@ function renderDrawer(data) {
   body.scrollTop = prevBodyScroll;
   const tl_el = body.querySelector(".tool-list");
   if (tl_el) tl_el.scrollTop = prevToolScroll;
+
+  const stop = document.getElementById("d-stop");
+  if (stop) {
+    stop.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!confirm(`Stop session "${row.name}"?`)) return;
+      stop.disabled = true;
+      stop.textContent = "Stopping…";
+      try {
+        await api(`/api/sessions/${encodeURIComponent(row.id)}/stop`, { method: "POST" });
+        await refreshDrawer();
+        await tick();
+      } catch (err) {
+        stop.disabled = false;
+        stop.textContent = "Stop";
+        alert("Stop failed: " + err.message);
+      }
+    });
+  }
 }
 
 function closeDrawer() {
@@ -398,14 +440,33 @@ async function tick() {
     console.error(e);
   }
 }
+function startStream() {
+  if (typeof EventSource === "undefined") return null;
+  const url = "/api/sessions/stream" + (TOKEN ? `?token=${encodeURIComponent(TOKEN)}` : "");
+  let es;
+  try { es = new EventSource(url); }
+  catch (e) { return null; }
+  es.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      renderRows(data);
+      renderCounts(data);
+      if (currentDrawerId) refreshDrawer();
+    } catch (e) { /* ignore */ }
+  };
+  es.onerror = () => {
+    es.close();
+    setInterval(tick, 2500);
+  };
+  return es;
+}
+
 async function init() {
   await tick();
   const params = new URLSearchParams(window.location.search);
   const openId = params.get("open");
-  if (openId) {
-    await openDrawer(openId);
-  }
-  setInterval(tick, 2500);
+  if (openId) await openDrawer(openId);
+  if (!startStream()) setInterval(tick, 2500);
 }
 init();
 </script>
