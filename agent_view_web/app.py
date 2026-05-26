@@ -15,6 +15,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
+from . import archive
 from . import state as state_mod
 from .state import (
     find_transcript,
@@ -181,12 +182,18 @@ def _augment_with_telemetry(row: dict, session_id: str) -> dict:
 def _collect_rows() -> list[dict]:
     live_keys = live_worker_keys()
     rows = []
+    live_ids: set[str] = set()
     for st in iter_jobs():
         row = _session_row(st, live_keys)
         sid = st.get("sessionId")
         if sid:
             _augment_with_telemetry(row, sid)
+        row["archived"] = False
+        archive.observe_row(st, row)
         rows.append(row)
+        live_ids.add(row["id"])
+    for arow in archive.iter_archived_rows(live_ids):
+        rows.append(arow)
     rows.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
     return rows
 
@@ -288,7 +295,12 @@ def postmortem(job_id: str):
             target = st
             break
     if not target:
-        raise HTTPException(404, "Session not found")
+        # Session was purged from ~/.claude/jobs/ — fall back to the archive
+        # snapshot taken when it became terminal.
+        archived = archive.fetch_archived_postmortem(job_id)
+        if archived is None:
+            raise HTTPException(404, "Session not found")
+        return archived
 
     timeline: list[dict] = []
     tl_path = Path(target["_timeline_path"])
@@ -309,11 +321,30 @@ def postmortem(job_id: str):
         if tpath:
             telemetry = analyze_transcript(tpath)
 
+    row = _session_row(target, live_worker_keys())
+    row["archived"] = False
     return {
-        "row": _session_row(target, live_worker_keys()),
+        "row": row,
         "timeline": timeline,
         "telemetry": telemetry,
     }
+
+
+@app.get("/api/sessions/{job_id}/diff", dependencies=[Depends(require_token)])
+def session_diff(job_id: str):
+    """Return the cumulative ``git diff`` for a session vs the HEAD captured
+    on first sight. Archived sessions serve a frozen snapshot."""
+    if not is_valid_job_id(job_id):
+        raise HTTPException(400, "Invalid job id")
+    cwd: str | None = None
+    for st in iter_jobs():
+        if st["_job_id"] == job_id:
+            cwd = st.get("cwd")
+            break
+    result = archive.diff_for_session(job_id, cwd)
+    if cwd is None and not result.get("archived"):
+        raise HTTPException(404, "Session not found")
+    return result
 
 
 @app.post("/api/sessions/{job_id}/stop", dependencies=[Depends(require_token)])

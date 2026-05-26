@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-view-web"
-version = "0.2.0"
+version = "0.3.0"
 description = "Web dashboard companion for Claude Code Agent View — live status, telemetry, and per-session post-mortem."
 readme = "README.md"
 requires-python = ">=3.10"

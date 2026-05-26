@@ -109,6 +109,19 @@
     font: inherit; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; }
   .stop-btn:hover:not(:disabled) { background: var(--failed); color: var(--bg); }
   .stop-btn:disabled { opacity: 0.5; cursor: default; }
+
+  .pill { display: inline-block; padding: 1px 7px; margin-left: 8px;
+    border: 1px solid var(--border); border-radius: 10px; font-size: 10px;
+    letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); }
+  .pill.archived { border-color: var(--accent); color: var(--accent); }
+
+  .diff { background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 4px; padding: 8px 12px; font-size: 11px; line-height: 1.4;
+    white-space: pre; overflow-x: auto; max-height: 440px; overflow-y: auto; }
+  .diff .add  { color: #6ee787; display: block; }
+  .diff .del  { color: #ff8a8a; display: block; }
+  .diff .hunk { color: var(--accent); display: block; }
+  .diff .file { color: var(--fg); display: block; font-weight: 500; }
 </style>
 </head>
 <body>
@@ -212,6 +225,7 @@ function renderRows(data) {
   empty.style.display = "none";
   tbody.innerHTML = sessions.map(s => {
     const status = statusLabel(s.status);
+    const archivedPill = s.archived ? `<span class="pill archived">archived</span>` : "";
     return `
       <tr data-id="${esc(s.id)}">
         <td>
@@ -219,7 +233,7 @@ function renderRows(data) {
           <span class="status-label">${esc(status)}</span>
         </td>
         <td>
-          <div class="name">${esc(s.name)}</div>
+          <div class="name">${esc(s.name)}${archivedPill}</div>
           <div class="intent" title="${esc(s.intent)}">${esc(s.intent || s.detail || "")}</div>
           ${s.branch ? `<div class="small branch">${esc(s.branch)}</div>` : ""}
         </td>
@@ -256,12 +270,13 @@ function renderCounts(data) {
 
 let currentDrawerId = null;
 let lastDrawerFingerprint = null;
+let diffFetchedForId = null;
 
 function drawerFingerprint(data) {
   const r = data.row || {};
   const t = data.telemetry || {};
   return [
-    r.status, r.updated_at,
+    r.status, r.updated_at, r.archived ? 1 : 0,
     t.tool_count, t.tokens_in, t.tokens_out, t.cache_read,
     (data.timeline || []).length,
   ].join("|");
@@ -270,6 +285,7 @@ function drawerFingerprint(data) {
 async function openDrawer(jobId) {
   currentDrawerId = jobId;
   lastDrawerFingerprint = null;
+  diffFetchedForId = null;
   const drawer = document.getElementById("drawer");
   const title = document.getElementById("d-title");
   const body = document.getElementById("d-body");
@@ -310,7 +326,10 @@ function renderDrawer(data) {
   const tl = data.timeline || [];
   const stopBtn = (row.status === "working" || row.status === "input")
     ? `<button id="d-stop" class="stop-btn">Stop</button>` : "";
-  title.innerHTML = `<span class="dot ${esc(statusLabel(row.status))}"></span> ${esc(row.name)} <span class="small" style="color:var(--dim);margin-left:8px;">live</span> ${stopBtn}`;
+  const stateBadge = row.archived
+    ? `<span class="pill archived">archived</span>`
+    : `<span class="small" style="color:var(--dim);margin-left:8px;">live</span>`;
+  title.innerHTML = `<span class="dot ${esc(statusLabel(row.status))}"></span> ${esc(row.name)} ${stateBadge} ${stopBtn}`;
 
   const prevBodyScroll = body.scrollTop;
   const prevToolScroll = (body.querySelector(".tool-list") || {}).scrollTop || 0;
@@ -390,7 +409,15 @@ function renderDrawer(data) {
     </section>
   ` : "";
 
-  body.innerHTML = stats + meta + timelineHtml + toolsHtml + filesHtml;
+  const diffHtml = `<section class="block" id="d-diff"><h3>Diff</h3><div class="small">Loading…</div></section>`;
+
+  body.innerHTML = stats + meta + timelineHtml + toolsHtml + filesHtml + diffHtml;
+  if (data.diff !== undefined) {
+    paintDiff(row.id, data.diff);
+  } else if (diffFetchedForId !== row.id) {
+    diffFetchedForId = row.id;
+    loadDiff(row.id).then(d => paintDiff(row.id, d));
+  }
   body.scrollTop = prevBodyScroll;
   const tl_el = body.querySelector(".tool-list");
   if (tl_el) tl_el.scrollTop = prevToolScroll;
@@ -418,9 +445,51 @@ function renderDrawer(data) {
 function closeDrawer() {
   currentDrawerId = null;
   lastDrawerFingerprint = null;
+  diffFetchedForId = null;
   const d = document.getElementById("drawer");
   d.classList.remove("open");
   d.setAttribute("aria-hidden", "true");
+}
+
+async function loadDiff(jobId) {
+  try {
+    const r = await api(`/api/sessions/${encodeURIComponent(jobId)}/diff`);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) { return null; }
+}
+
+function renderDiffHtml(d) {
+  if (!d) {
+    return `<h3>Diff</h3><div class="small">Diff unavailable.</div>`;
+  }
+  const baseLabel = d.base_ref ? d.base_ref.slice(0, 8) : null;
+  const heading = baseLabel
+    ? `<h3>Diff vs ${esc(baseLabel)}${d.archived ? " (archived)" : ""}</h3>`
+    : `<h3>Diff</h3>`;
+  if (!d.base_ref) {
+    return heading + `<div class="small">No git repo at session cwd, or HEAD not captured.</div>`;
+  }
+  if (!d.diff) {
+    return heading + `<div class="small">No changes since base ref.</div>`;
+  }
+  const lines = d.diff.split("\n").map(l => {
+    let cls = "";
+    if (l.startsWith("diff --git") || l.startsWith("index ")) cls = "file";
+    else if (l.startsWith("+++") || l.startsWith("---")) cls = "file";
+    else if (l.startsWith("+")) cls = "add";
+    else if (l.startsWith("-")) cls = "del";
+    else if (l.startsWith("@@")) cls = "hunk";
+    return cls ? `<span class="${cls}">${esc(l)}</span>` : esc(l);
+  }).join("\n");
+  return heading + `<div class="diff">${lines}</div>`;
+}
+
+function paintDiff(jobId, d) {
+  if (currentDrawerId !== jobId) return;
+  const el = document.getElementById("d-diff");
+  if (!el) return;
+  el.innerHTML = renderDiffHtml(d);
 }
 
 document.getElementById("d-close").addEventListener("click", closeDrawer);
