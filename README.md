@@ -10,14 +10,15 @@ Agent View tells you *what is running*. This tells you *what each session has co
 
 - **Live table** of every background session in `~/.claude/jobs/` — status, name, intent, idle time, branch.
 - **Telemetry columns** — tool calls, input/output tokens, cost, model. The column Agent View should have.
-- **Post-mortem drawer** — click any row. Get the full state timeline, every tool call with arguments, every file touched, total duration, and a cost breakdown.
+- **Post-mortem drawer** — click any row. Get the full state timeline, every tool call with arguments, every file touched, total duration, a cost breakdown, and the cumulative `git diff` since the session started.
+- **Persistent archive** — completed sessions are snapshotted into SQLite the moment they reach a terminal status, so the dashboard still has them after `~/.claude/jobs/<id>/` is purged. Archived rows show up in the live table tagged with an `archived` pill.
 - **Stop a session** from the drawer — drops a `STOP` sentinel the supervisor picks up.
 - **Per-message cost** — sessions that mix models (Haiku for compaction, Sonnet/Opus for the loop) get billed correctly per message.
 - **Search / filter / rollup** — `/api/sessions?status=…&branch=…&since=…&limit=&offset=` and `/api/summary` (with the same filters) for cost-by-day, by-branch, by-model.
 - **Live updates over SSE** — the dashboard subscribes to `/api/sessions/stream`; the stream honours the same filters and ships a heartbeat so proxies don't kill it. Polling is the fallback.
 - **LAN-reachable with auth** — `--bind` exposes it on 0.0.0.0 and requires a token; triage from your phone without leaking transcripts.
 
-No daemon. No DB. Reads the same on-disk state the supervisor writes; nothing is captured separately.
+No daemon. One small SQLite file alongside `~/.claude/` to hold the archive — opt out with `AGENT_VIEW_DB=off`. Otherwise reads the same on-disk state the supervisor writes; nothing is captured separately while the session is live.
 
 ## Install
 
@@ -78,13 +79,36 @@ Status buckets: **Ready / Input / Working / Completed / Stopped / Failed**.
 
 `Stopped` is the bucket that isn't in the TUI: a session whose `state.json` still says `working` but the supervisor's `daemon.status.json` has no live worker for it (typical after sleep, daemon restart, or an abandoned session). The dashboard cross-checks the two and demotes stale "working" rows to "stopped" so the count is honest. Tune the threshold with `--stale-after <ms>` or `AGENT_VIEW_STALE_MS`.
 
+## Persistence
+
+By default the dashboard writes a small SQLite file at `${AGENT_VIEW_CLAUDE_HOME:-~/.claude}/agent-view-web.db`. Override the path with `AGENT_VIEW_DB=/path/to/file.db`, or disable persistence entirely with `AGENT_VIEW_DB=off`.
+
+Two things land in the DB:
+
+| Table | Written when | What's stored |
+|---|---|---|
+| `sessions`  | Session first observed in a terminal status (`completed` / `stopped` / `failed`), and re-written whenever its `updated_at` advances | The same row payload the live table shows, plus the timeline jsonl, telemetry snapshot, and the cumulative diff vs the captured base ref. Survives `~/.claude/jobs/<id>/` cleanup. |
+| `base_refs` | First time the dashboard sees a session — captures `git rev-parse HEAD` of the session's `cwd` | One row per session. Empty `base_ref` means capture was attempted and the cwd wasn't a git repo, so we don't re-invoke git on every refresh. |
+
+Archived rows show up in `/api/sessions` once the live job directory disappears, marked with `"archived": true`. `/api/sessions/{id}/postmortem` falls back to the archive when the live state is gone.
+
+## Diff in the drawer
+
+Every drawer fetches `/api/sessions/{id}/diff`:
+
+- **Live session** → `git diff <base_ref>` run inside the session's `cwd`, where `<base_ref>` is the HEAD captured the first time we saw the session. This is the cumulative change set since the agent started, including uncommitted edits.
+- **Archived session** → the diff text snapshotted at terminal time, frozen so it's stable after the working tree moves on.
+
+Diffs over 1 MB are truncated. If the cwd isn't a git repo, the diff section reports that and the rest of the drawer still renders.
+
 ## API
 
 | Endpoint | Method | Notes |
 |---|---|---|
 | `/api/sessions` | GET | `?status=working,input`, `?branch=…`, `?since=2026-05-21T08:00:00Z`, `?limit=N&offset=M` (defaults: limit=500, offset=0). Response includes `total` and `as_of`. |
 | `/api/sessions/stream` | GET | Server-sent events; same payload and filters as `/api/sessions`. Sends `: ping` heartbeats at least every 15 s. |
-| `/api/sessions/{id}/postmortem` | GET | Timeline + full telemetry. `{id}` must match `^[A-Za-z0-9][A-Za-z0-9_-]*$`. |
+| `/api/sessions/{id}/postmortem` | GET | Timeline + full telemetry. Falls back to the archive for purged sessions. `{id}` must match `^[A-Za-z0-9][A-Za-z0-9_-]*$`. |
+| `/api/sessions/{id}/diff` | GET | `{base_ref, diff, archived}` — `git diff` since the session was first observed. Frozen snapshot for archived sessions. |
 | `/api/sessions/{id}/stop` | POST | Atomically writes a `STOP` sentinel in the job dir. Same `{id}` shape rule as above. |
 | `/api/summary` | GET | Total cost, plus rollups by day / branch / model / cwd. Accepts the same `status` / `branch` / `since` filters as `/api/sessions`. |
 | `/healthz` | GET | Liveness probe — open, no token required. |
@@ -134,6 +158,7 @@ agent_view_web/
 ├── app.py            # FastAPI app + routes
 ├── state.py          # Discovers jobs in ~/.claude
 ├── telemetry.py      # Parses transcript jsonl
+├── archive.py        # SQLite snapshot of terminal sessions + git diff capture
 ├── pricing.py        # Model → cost rates
 ├── __main__.py       # CLI entrypoint
 └── static/
@@ -144,7 +169,7 @@ agent_view_web/
 
 - Not a clone of `claude agents` — run that for the TUI.
 - Not cross-machine — yet. The state files are local; aggregating across hosts is a v2.
-- Not a session capture tool. If a session is purged from `~/.claude/jobs/`, it's gone.
+- Not a transcript capture tool. The archive keeps the row, timeline, telemetry snapshot, and diff for purged sessions, but does not mirror the underlying transcript jsonl — if that file is deleted from `~/.claude/projects/`, the tool-call list and token totals in the archived snapshot are all you have.
 
 ## License
 
